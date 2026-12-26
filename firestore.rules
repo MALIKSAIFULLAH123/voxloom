@@ -1,0 +1,640 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Primitive Helpers ----
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isSuperAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'malikforbusines@gmail.com' ||
+        exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid))
+      );
+    }
+
+    function isTenantMember(tenantId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid));
+    }
+
+    function isTenantAdmin(tenantId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid)).data.status == 'active' &&
+        (get(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid)).data.role in ['owner', 'admin']);
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(d) {
+      return d.uid is string && d.uid == request.auth.uid && isValidId(d.uid)
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 160
+        && d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 100
+        && (!('photoURL' in d) || (d.photoURL is string && d.photoURL.size() <= 500))
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 32))
+        && d.role in ['user', 'super_admin']
+        && (!('activeTenantId' in d) || (d.activeTenantId is string && d.activeTenantId.size() <= 128))
+        && d.onboardingCompleted is bool
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidUserTenantMembership(d, tenantId) {
+      return d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.businessName is string && d.businessName.size() >= 1 && d.businessName.size() <= 120
+        && d.industry is string && d.industry.size() >= 1 && d.industry.size() <= 64
+        && d.role in ['owner', 'admin', 'staff']
+        && d.status in ['active', 'suspended']
+        && d.createdAt is timestamp;
+    }
+
+    function isValidTenant(d, tenantId) {
+      return d.id is string && d.id == tenantId && isValidId(d.id)
+        && d.ownerId is string && isValidId(d.ownerId)
+        && d.businessName is string && d.businessName.size() >= 1 && d.businessName.size() <= 120
+        && d.industry in ['restaurant', 'hotel', 'clinic', 'hospital', 'real_estate', 'ecommerce', 'salon', 'support', 'other']
+        && d.country is string && d.country.size() >= 1 && d.country.size() <= 80
+        && d.timezone is string && d.timezone.size() >= 1 && d.timezone.size() <= 80
+        && (!('address' in d) || (d.address is string && d.address.size() <= 240))
+        && (!('contactEmail' in d) || (d.contactEmail is string && d.contactEmail.size() <= 160))
+        && (!('contactPhone' in d) || (d.contactPhone is string && d.contactPhone.size() <= 40))
+        && (!('businessHours' in d) || (d.businessHours is string && d.businessHours.size() <= 500))
+        && d.recordingConsentEnabled is bool
+        && (!('strictPrivacyMode' in d) || d.strictPrivacyMode is bool)
+        && d.planId in ['free', 'starter', 'professional', 'enterprise']
+        && d.status in ['active', 'suspended']
+        && d.onboardingStep is int && d.onboardingStep >= 1 && d.onboardingStep <= 9
+        && d.onboardingCompleted is bool
+        && d.minutesUsed is number && d.minutesUsed >= 0 && d.minutesUsed <= 1000000
+        && (!('callsCount' in d) || (d.callsCount is int && d.callsCount >= 0 && d.callsCount <= 10000000))
+        && (!('currency' in d) || d.currency in ['USD', 'PKR', 'EUR', 'GBP', 'AED', 'SAR'])
+        && (!('customMonthlyPrice' in d) || (d.customMonthlyPrice is number && d.customMonthlyPrice >= 0 && d.customMonthlyPrice <= 10000000))
+        && (!('customMonthlyMinutes' in d) || (d.customMonthlyMinutes is int && d.customMonthlyMinutes >= 0 && d.customMonthlyMinutes <= 10000000))
+        && (!('customMaxAgents' in d) || (d.customMaxAgents is int && d.customMaxAgents >= 1 && d.customMaxAgents <= 10000))
+        && (!('customMaxNumbers' in d) || (d.customMaxNumbers is int && d.customMaxNumbers >= 0 && d.customMaxNumbers <= 10000))
+        && (!('billingCycle' in d) || d.billingCycle in ['monthly', 'quarterly', 'annual'])
+        && (!('subscriptionStatus' in d) || d.subscriptionStatus in ['active', 'trial', 'past_due', 'paused', 'cancelled'])
+        && (!('billingStartDate' in d) || (d.billingStartDate is string && d.billingStartDate.size() <= 20))
+        && (!('nextBillingDate' in d) || (d.nextBillingDate is string && d.nextBillingDate.size() <= 20))
+        && (!('lastPaymentDate' in d) || (d.lastPaymentDate is string && d.lastPaymentDate.size() <= 20))
+        && (!('billingNotes' in d) || (d.billingNotes is string && d.billingNotes.size() <= 500))
+        && (!('templateId' in d) || (d.templateId is string && d.templateId.size() <= 128))
+        && (!('templateName' in d) || (d.templateName is string && d.templateName.size() <= 120))
+        && (!('pendingOwnerEmail' in d) || (d.pendingOwnerEmail is string && d.pendingOwnerEmail.size() <= 160))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidMember(d, tenantId, memberUid) {
+      return d.uid is string && d.uid == memberUid && isValidId(d.uid)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.email is string && d.email.size() <= 160
+        && d.displayName is string && d.displayName.size() >= 1 && d.displayName.size() <= 100
+        && d.role in ['owner', 'admin', 'staff']
+        && d.status in ['active', 'invited', 'revoked']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAgent(d, tenantId, agentId) {
+      return d.id is string && d.id == agentId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 100
+        && (!('description' in d) || (d.description is string && d.description.size() <= 400))
+        && d.status in ['active', 'paused', 'draft']
+        && d.engineProvider in ['gemini', 'openrouter', 'izwi', 'openai_realtime', 'hf_s2s', 'pipecat']
+        && (!('sttModel' in d) || (d.sttModel is string && d.sttModel.size() <= 120))
+        && (!('llmModel' in d) || (d.llmModel is string && d.llmModel.size() <= 120))
+        && (!('ttsModel' in d) || (d.ttsModel is string && d.ttsModel.size() <= 120))
+        && (!('voiceId' in d) || (d.voiceId is string && d.voiceId.size() <= 120))
+        && (!('voiceGender' in d) || d.voiceGender in ['female', 'male', 'neutral'])
+        && (!('accent' in d) || d.accent in ['pakistani', 'british', 'american', 'indian', 'arabic', 'neutral'])
+        && (!('responseStyle' in d) || d.responseStyle in ['short', 'balanced', 'detailed'])
+        && (!('autoLanguageSwitch' in d) || d.autoLanguageSwitch is bool)
+        && d.language is string && d.language.size() >= 1 && d.language.size() <= 40
+        && d.speakingSpeed is number && d.speakingSpeed >= 0.5 && d.speakingSpeed <= 2.0
+        && (!('tone' in d) || (d.tone is string && d.tone.size() <= 60))
+        && d.personality in ['professional', 'friendly', 'funny', 'casual', 'formal', 'helpful', 'custom']
+        && (!('customInstructions' in d) || (d.customInstructions is string && d.customInstructions.size() <= 2000))
+        && d.greeting is string && d.greeting.size() <= 400
+        && d.fallbackResponse is string && d.fallbackResponse.size() <= 400
+        && (!('escalationRule' in d) || (d.escalationRule is string && d.escalationRule.size() <= 400))
+        && d.maxTurnCount is int && d.maxTurnCount >= 1 && d.maxTurnCount <= 100
+        && d.enabledTools is list && d.enabledTools.size() <= 15
+        && (d.enabledTools.size() == 0 || d.enabledTools[0] is string)
+        && d.createdBy is string && isValidId(d.createdBy)
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidPhoneNumber(d, tenantId, numberId) {
+      return d.id is string && d.id == numberId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.number is string && d.number.size() >= 4 && d.number.size() <= 32
+        && (!('label' in d) || (d.label is string && d.label.size() <= 80))
+        && d.provider in ['simulator', 'sip_trunk', 'asterisk', 'forwarding', 'whatsapp']
+        && (!('agentId' in d) || (d.agentId is string && d.agentId.size() <= 128))
+        && d.status in ['active', 'pending_carrier', 'disabled']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidKnowledgeDoc(d, tenantId, docId) {
+      return d.id is string && d.id == docId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 140
+        && d.category in ['general', 'faq', 'menu', 'products', 'services', 'pricing', 'policies', 'hours', 'contact']
+        && d.content is string && d.content.size() >= 1 && d.content.size() <= 8000
+        && (!('agentId' in d) || (d.agentId is string && d.agentId.size() <= 128))
+        && (!('sourceLabel' in d) || (d.sourceLabel is string && d.sourceLabel.size() <= 120))
+        && d.status in ['ready', 'draft', 'archived']
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidCallRecord(d, tenantId, callId) {
+      return d.id is string && d.id == callId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.agentId is string && isValidId(d.agentId)
+        && d.agentName is string && d.agentName.size() >= 1 && d.agentName.size() <= 100
+        && (!('phoneNumber' in d) || (d.phoneNumber is string && d.phoneNumber.size() <= 32))
+        && (!('callerNumber' in d) || (d.callerNumber is string && d.callerNumber.size() <= 32))
+        && d.mode in ['izwi_realtime', 'browser_preview', 'simulated_call', 'sip_inbound']
+        && d.status in ['active', 'completed', 'missed', 'transferred', 'failed']
+        && (!('outcome' in d) || (d.outcome is string && d.outcome.size() <= 120))
+        && d.durationSeconds is number && d.durationSeconds >= 0 && d.durationSeconds <= 86400
+        && d.transcript is string && d.transcript.size() <= 16000
+        && (!('summary' in d) || (d.summary is string && d.summary.size() <= 2000))
+        && (!('recordingRef' in d) || (d.recordingRef is string && d.recordingRef.size() <= 300))
+        && d.consentRecorded is bool
+        && d.toolsExecuted is list && d.toolsExecuted.size() <= 30
+        && (d.toolsExecuted.size() == 0 || d.toolsExecuted[0] is string)
+        && (!('aiProvider' in d) || (d.aiProvider is string && d.aiProvider.size() <= 60))
+        && (!('aiModel' in d) || (d.aiModel is string && d.aiModel.size() <= 120))
+        && (!('callSessionId' in d) || (d.callSessionId is string && d.callSessionId.size() <= 128))
+        && (!('errorMessage' in d) || (d.errorMessage is string && d.errorMessage.size() <= 400))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidBusinessAction(d, tenantId, actionId) {
+      return d.id is string && d.id == actionId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.type in ['reservation', 'order', 'appointment', 'customer']
+        && d.customerName is string && d.customerName.size() >= 1 && d.customerName.size() <= 120
+        && (!('customerContact' in d) || (d.customerContact is string && d.customerContact.size() <= 100))
+        && d.summary is string && d.summary.size() >= 1 && d.summary.size() <= 500
+        && (!('scheduledFor' in d) || (d.scheduledFor is string && d.scheduledFor.size() <= 80))
+        && (!('amount' in d) || (d.amount is number && d.amount >= 0 && d.amount <= 10000000))
+        && d.status in ['pending', 'confirmed', 'completed', 'cancelled']
+        && (!('sourceCallId' in d) || (d.sourceCallId is string && d.sourceCallId.size() <= 128))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidWebhookEndpoint(d, tenantId, webhookId) {
+      return d.id is string && d.id == webhookId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 100
+        && d.url is string && d.url.size() >= 8 && d.url.size() <= 500
+        && d.url.matches('^https?://.+')
+        && d.events is list && d.events.size() >= 1 && d.events.size() <= 10
+        && d.events[0] is string
+        && d.enabled is bool
+        && (!('lastTestStatus' in d) || (d.lastTestStatus is string && d.lastTestStatus.size() <= 40))
+        && (!('lastTestedAt' in d) || (d.lastTestedAt is string && d.lastTestedAt.size() <= 40))
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(d, tenantId, logId) {
+      return d.id is string && d.id == logId && isValidId(d.id)
+        && d.tenantId is string && d.tenantId == tenantId && isValidId(d.tenantId)
+        && d.actorUid is string && d.actorUid == request.auth.uid
+        && d.action is string && d.action.size() >= 1 && d.action.size() <= 120
+        && (!('target' in d) || (d.target is string && d.target.size() <= 200))
+        && (!('details' in d) || (d.details is string && d.details.size() <= 1000))
+        && d.createdAt is timestamp;
+    }
+
+    function isValidPlan(d, planId) {
+      return d.id == planId && planId in ['free', 'starter', 'professional', 'enterprise']
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 60
+        && d.monthlyPriceUsd is number && d.monthlyPriceUsd >= 0 && d.monthlyPriceUsd <= 100000
+        && d.maxAgents is int && d.maxAgents >= 1 && d.maxAgents <= 10000
+        && d.maxNumbers is int && d.maxNumbers >= 0 && d.maxNumbers <= 10000
+        && d.monthlyMinutes is int && d.monthlyMinutes >= 0 && d.monthlyMinutes <= 10000000
+        && d.maxTeamMembers is int && d.maxTeamMembers >= 1 && d.maxTeamMembers <= 10000
+        && d.maxKnowledgeDocs is int && d.maxKnowledgeDocs >= 1 && d.maxKnowledgeDocs <= 100000
+        && (!('audience' in d) || (d.audience is string && d.audience.size() <= 120))
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidContactInquiry(d, inquiryId) {
+      return d.id is string && d.id == inquiryId && isValidId(d.id)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 100
+        && d.email is string && d.email.size() >= 3 && d.email.size() <= 160
+        && (!('company' in d) || (d.company is string && d.company.size() <= 120))
+        && d.message is string && d.message.size() >= 5 && d.message.size() <= 2000
+        && d.createdAt is timestamp;
+    }
+
+    function isValidServiceTemplate(d, templateId) {
+      return d.id is string && d.id == templateId && isValidId(d.id)
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 100
+        && d.industry in ['restaurant', 'hotel', 'clinic', 'hospital', 'real_estate', 'ecommerce', 'salon', 'support', 'other']
+        && (!('description' in d) || (d.description is string && d.description.size() <= 400))
+        && d.agentName is string && d.agentName.size() >= 1 && d.agentName.size() <= 100
+        && d.engineProvider in ['gemini', 'openrouter', 'izwi', 'openai_realtime', 'hf_s2s', 'pipecat']
+        && d.language is string && d.language.size() >= 1 && d.language.size() <= 40
+        && (!('voiceGender' in d) || d.voiceGender in ['female', 'male', 'neutral'])
+        && (!('accent' in d) || d.accent in ['pakistani', 'british', 'american', 'indian', 'arabic', 'neutral'])
+        && (!('responseStyle' in d) || d.responseStyle in ['short', 'balanced', 'detailed'])
+        && (!('autoLanguageSwitch' in d) || d.autoLanguageSwitch is bool)
+        && d.personality in ['professional', 'friendly', 'funny', 'casual', 'formal', 'helpful', 'custom']
+        && (!('tone' in d) || (d.tone is string && d.tone.size() <= 60))
+        && d.speakingSpeed is number && d.speakingSpeed >= 0.5 && d.speakingSpeed <= 2.0
+        && d.greeting is string && d.greeting.size() <= 400
+        && d.fallbackResponse is string && d.fallbackResponse.size() <= 400
+        && (!('escalationRule' in d) || (d.escalationRule is string && d.escalationRule.size() <= 400))
+        && (!('customInstructions' in d) || (d.customInstructions is string && d.customInstructions.size() <= 2000))
+        && d.enabledTools is list && d.enabledTools.size() <= 15
+        && (d.enabledTools.size() == 0 || d.enabledTools[0] is string)
+        && (!('knowledgeTitle' in d) || (d.knowledgeTitle is string && d.knowledgeTitle.size() <= 140))
+        && (!('knowledgeCategory' in d) || d.knowledgeCategory in ['general', 'faq', 'menu', 'products', 'services', 'pricing', 'policies', 'hours', 'contact'])
+        && (!('knowledgeContent' in d) || (d.knowledgeContent is string && d.knowledgeContent.size() <= 8000))
+        && d.defaultPlanId in ['free', 'starter', 'professional', 'enterprise']
+        && d.defaultCurrency in ['USD', 'PKR', 'EUR', 'GBP', 'AED', 'SAR']
+        && d.defaultMonthlyPrice is number && d.defaultMonthlyPrice >= 0 && d.defaultMonthlyPrice <= 10000000
+        && d.defaultMonthlyMinutes is int && d.defaultMonthlyMinutes >= 0 && d.defaultMonthlyMinutes <= 10000000
+        && d.defaultMaxAgents is int && d.defaultMaxAgents >= 1 && d.defaultMaxAgents <= 10000
+        && d.defaultMaxNumbers is int && d.defaultMaxNumbers >= 0 && d.defaultMaxNumbers <= 10000
+        && d.createdAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isValidSubscriptionPayment(d, paymentId) {
+      return d.id is string && d.id == paymentId && isValidId(d.id)
+        && d.tenantId is string && isValidId(d.tenantId)
+        && d.businessName is string && d.businessName.size() >= 1 && d.businessName.size() <= 120
+        && d.amount is number && d.amount >= 0 && d.amount <= 10000000
+        && d.currency in ['USD', 'PKR', 'EUR', 'GBP', 'AED', 'SAR']
+        && d.billingCycle in ['monthly', 'quarterly', 'annual']
+        && (!('periodLabel' in d) || (d.periodLabel is string && d.periodLabel.size() <= 60))
+        && d.method in ['bank_transfer', 'cash', 'card', 'easypaisa', 'jazzcash', 'other']
+        && d.status in ['paid', 'pending', 'refunded']
+        && (!('note' in d) || (d.note is string && d.note.size() <= 300))
+        && d.paidAt is string && d.paidAt.size() >= 4 && d.paidAt.size() <= 20
+        && d.recordedBy is string && d.recordedBy == request.auth.uid
+        && d.createdAt is timestamp;
+    }
+
+    // ---- Users (Private PII) ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'onboardingCompleted', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'phone', 'role', 'activeTenantId', 'onboardingCompleted', 'createdAt', 'updatedAt'])
+        && incoming().role == 'user'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming()) && (
+        isSuperAdmin() || (
+          isOwner(userId)
+          && incoming().role == existing().role
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'phone', 'activeTenantId', 'onboardingCompleted', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(userId) && isSuperAdmin();
+    }
+
+    // ---- Super Admins Registry ----
+    match /superAdmins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // ---- User Tenant Discovery Index ----
+    match /userTenants/{userId}/memberships/{tenantId} {
+      allow get: if isValidId(userId) && isValidId(tenantId) && (isOwner(userId) || isSuperAdmin());
+      allow list: if isOwner(userId) || isSuperAdmin();
+      allow create: if isValidId(userId) && isValidId(tenantId) && isVerified()
+        && isValidUserTenantMembership(incoming(), tenantId)
+        && incoming().keys().hasAll(['tenantId', 'businessName', 'industry', 'role', 'status', 'createdAt'])
+        && incoming().keys().hasOnly(['tenantId', 'businessName', 'industry', 'role', 'status', 'createdAt'])
+        && incoming().createdAt == request.time
+        && (
+          isSuperAdmin() ||
+          (isOwner(userId) && existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/members/$(request.auth.uid)))
+        );
+      allow update: if isValidId(userId) && isValidId(tenantId) && isVerified() && isValidUserTenantMembership(incoming(), tenantId) && (
+        isSuperAdmin() || (
+          isOwner(userId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'industry'])
+        )
+      );
+      allow delete: if isValidId(userId) && isValidId(tenantId) && (isSuperAdmin() || isOwner(userId));
+    }
+
+    // ---- Tenants ----
+    match /tenants/{tenantId} {
+      allow get: if isValidId(tenantId) && (isTenantMember(tenantId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(tenantId) && isVerified()
+        && isValidTenant(incoming(), tenantId)
+        && incoming().keys().hasAll(['id', 'ownerId', 'businessName', 'industry', 'country', 'timezone', 'planId', 'status', 'onboardingStep', 'onboardingCompleted', 'minutesUsed', 'recordingConsentEnabled', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isSuperAdmin()
+            && incoming().keys().hasOnly(['id', 'ownerId', 'businessName', 'industry', 'country', 'timezone', 'address', 'contactEmail', 'contactPhone', 'businessHours', 'recordingConsentEnabled', 'strictPrivacyMode', 'planId', 'status', 'onboardingStep', 'onboardingCompleted', 'minutesUsed', 'callsCount', 'currency', 'customMonthlyPrice', 'customMonthlyMinutes', 'customMaxAgents', 'customMaxNumbers', 'billingCycle', 'subscriptionStatus', 'billingStartDate', 'nextBillingDate', 'lastPaymentDate', 'billingNotes', 'templateId', 'templateName', 'pendingOwnerEmail', 'createdAt', 'updatedAt'])) ||
+          (incoming().keys().hasOnly(['id', 'ownerId', 'businessName', 'industry', 'country', 'timezone', 'address', 'contactEmail', 'contactPhone', 'businessHours', 'recordingConsentEnabled', 'strictPrivacyMode', 'planId', 'status', 'onboardingStep', 'onboardingCompleted', 'minutesUsed', 'createdAt', 'updatedAt'])
+            && incoming().ownerId == request.auth.uid
+            && incoming().planId == 'free'
+            && incoming().status == 'active'
+            && incoming().minutesUsed == 0)
+        );
+      allow update: if isValidId(tenantId) && isVerified() && isValidTenant(incoming(), tenantId) && (
+        isSuperAdmin() || (
+          isTenantAdmin(tenantId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().planId == existing().planId
+          && incoming().status == existing().status
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'industry', 'country', 'timezone', 'address', 'contactEmail', 'contactPhone', 'businessHours', 'recordingConsentEnabled', 'strictPrivacyMode', 'onboardingStep', 'onboardingCompleted', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(tenantId) && isSuperAdmin();
+
+      // ---- Tenant Members ----
+      match /members/{memberUid} {
+        allow get: if isValidId(tenantId) && isValidId(memberUid) && (isTenantMember(tenantId) || isOwner(memberUid) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(memberUid) && isVerified()
+          && isValidMember(incoming(), tenantId, memberUid)
+          && incoming().keys().hasAll(['uid', 'tenantId', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['uid', 'tenantId', 'email', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            isSuperAdmin() ||
+            isTenantAdmin(tenantId) ||
+            (isOwner(memberUid) && incoming().role == 'owner' && getAfter(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid)
+          );
+        allow update: if isValidId(tenantId) && isValidId(memberUid) && isVerified()
+          && isValidMember(incoming(), tenantId, memberUid) && (
+            isSuperAdmin() || (
+              isTenantAdmin(tenantId)
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(memberUid) && (isSuperAdmin() || isTenantAdmin(tenantId));
+      }
+
+      // ---- Agents ----
+      match /agents/{agentId} {
+        allow get: if isValidId(tenantId) && isValidId(agentId) && (isTenantMember(tenantId) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(agentId) && isVerified()
+          && isValidAgent(incoming(), tenantId, agentId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'name', 'status', 'engineProvider', 'language', 'speakingSpeed', 'personality', 'greeting', 'fallbackResponse', 'maxTurnCount', 'enabledTools', 'createdBy', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'name', 'description', 'status', 'engineProvider', 'sttModel', 'llmModel', 'ttsModel', 'voiceId', 'voiceGender', 'accent', 'responseStyle', 'autoLanguageSwitch', 'language', 'speakingSpeed', 'tone', 'personality', 'customInstructions', 'greeting', 'fallbackResponse', 'escalationRule', 'maxTurnCount', 'enabledTools', 'createdBy', 'createdAt', 'updatedAt'])
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(agentId) && isVerified()
+          && isValidAgent(incoming(), tenantId, agentId) && (
+            isSuperAdmin() || (
+              isTenantAdmin(tenantId)
+              && incoming().createdBy == existing().createdBy
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'status', 'engineProvider', 'sttModel', 'llmModel', 'ttsModel', 'voiceId', 'voiceGender', 'accent', 'responseStyle', 'autoLanguageSwitch', 'language', 'speakingSpeed', 'tone', 'personality', 'customInstructions', 'greeting', 'fallbackResponse', 'escalationRule', 'maxTurnCount', 'enabledTools', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(agentId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+      }
+
+      // ---- Phone Numbers ----
+      match /phoneNumbers/{numberId} {
+        allow get: if isValidId(tenantId) && isValidId(numberId) && (isTenantMember(tenantId) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(numberId) && isVerified()
+          && isValidPhoneNumber(incoming(), tenantId, numberId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'number', 'provider', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'number', 'label', 'provider', 'agentId', 'status', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(numberId) && isVerified()
+          && isValidPhoneNumber(incoming(), tenantId, numberId) && (
+            isSuperAdmin() || (
+              isTenantAdmin(tenantId)
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'provider', 'agentId', 'status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(numberId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+      }
+
+      // ---- Knowledge Base ----
+      match /knowledgeDocs/{docId} {
+        allow get: if isValidId(tenantId) && isValidId(docId) && (isTenantMember(tenantId) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(docId) && isVerified()
+          && isValidKnowledgeDoc(incoming(), tenantId, docId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'title', 'category', 'content', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'title', 'category', 'content', 'agentId', 'sourceLabel', 'status', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(docId) && isVerified()
+          && isValidKnowledgeDoc(incoming(), tenantId, docId) && (
+            isSuperAdmin() || (
+              isTenantAdmin(tenantId)
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'content', 'agentId', 'sourceLabel', 'status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(docId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+      }
+
+      // ---- Calls ----
+      match /calls/{callId} {
+        allow get: if isValidId(tenantId) && isValidId(callId) && (isTenantMember(tenantId) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(callId) && isVerified()
+          && isValidCallRecord(incoming(), tenantId, callId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'agentId', 'agentName', 'mode', 'status', 'durationSeconds', 'transcript', 'consentRecorded', 'toolsExecuted', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'agentId', 'agentName', 'phoneNumber', 'callerNumber', 'mode', 'status', 'outcome', 'durationSeconds', 'transcript', 'summary', 'recordingRef', 'consentRecorded', 'toolsExecuted', 'aiProvider', 'aiModel', 'callSessionId', 'errorMessage', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantMember(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(callId) && isVerified()
+          && isValidCallRecord(incoming(), tenantId, callId) && (
+            isSuperAdmin() || (
+              isTenantMember(tenantId)
+              && existing().status != 'completed'
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'outcome', 'durationSeconds', 'transcript', 'summary', 'recordingRef', 'toolsExecuted', 'aiProvider', 'aiModel', 'callSessionId', 'errorMessage', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(callId) && isSuperAdmin();
+      }
+
+      // ---- Business Actions (Reservations, Orders, Appointments, Customers) ----
+      match /actions/{actionId} {
+        allow get: if isValidId(tenantId) && isValidId(actionId) && (isTenantMember(tenantId) || isSuperAdmin());
+        allow list: if isTenantMember(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(actionId) && isVerified()
+          && isValidBusinessAction(incoming(), tenantId, actionId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'type', 'customerName', 'summary', 'status', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'type', 'customerName', 'customerContact', 'summary', 'scheduledFor', 'amount', 'status', 'sourceCallId', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantMember(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(actionId) && isVerified()
+          && isValidBusinessAction(incoming(), tenantId, actionId) && (
+            isSuperAdmin() || (
+              isTenantMember(tenantId)
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'customerContact', 'summary', 'scheduledFor', 'amount', 'status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(tenantId) && isValidId(actionId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+      }
+
+      // ---- Immutable Audit Logs ----
+      match /auditLogs/{logId} {
+        allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow list: if isTenantAdmin(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(logId) && isVerified()
+          && isValidAuditLog(incoming(), tenantId, logId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'actorUid', 'action', 'createdAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'actorUid', 'action', 'target', 'details', 'createdAt'])
+          && incoming().createdAt == request.time
+          && (isTenantMember(tenantId) || isSuperAdmin());
+        allow update, delete: if false;
+      }
+
+      // ---- Tenant Outbound Automation Webhooks ----
+      match /webhooks/{webhookId} {
+        allow get: if isValidId(tenantId) && isValidId(webhookId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow list: if isTenantAdmin(tenantId) || isSuperAdmin();
+        allow create: if isValidId(tenantId) && isValidId(webhookId) && isVerified()
+          && isValidWebhookEndpoint(incoming(), tenantId, webhookId)
+          && incoming().keys().hasAll(['id', 'tenantId', 'name', 'url', 'events', 'enabled', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'tenantId', 'name', 'url', 'events', 'enabled', 'lastTestStatus', 'lastTestedAt', 'createdAt', 'updatedAt'])
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow update: if isValidId(tenantId) && isValidId(webhookId) && isVerified()
+          && isValidWebhookEndpoint(incoming(), tenantId, webhookId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'url', 'events', 'enabled', 'lastTestStatus', 'lastTestedAt', 'updatedAt'])
+          && (isTenantAdmin(tenantId) || isSuperAdmin());
+        allow delete: if isValidId(tenantId) && isValidId(webhookId) && (isTenantAdmin(tenantId) || isSuperAdmin());
+      }
+    }
+
+    // ---- Subscription Plans ----
+    match /plans/{planId} {
+      allow get, list: if true;
+      allow create, update: if isValidId(planId) && isSuperAdmin() && isValidPlan(incoming(), planId) && incoming().updatedAt == request.time;
+      allow delete: if isValidId(planId) && isSuperAdmin();
+    }
+
+    // ---- Contact Inquiries ----
+    match /contactInquiries/{inquiryId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(inquiryId)
+        && isValidContactInquiry(incoming(), inquiryId)
+        && incoming().keys().hasAll(['id', 'name', 'email', 'message', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'name', 'email', 'company', 'message', 'createdAt'])
+        && incoming().createdAt == request.time;
+      allow update, delete: if isValidId(inquiryId) && isSuperAdmin();
+    }
+
+    // ---- Super Admin Reusable Service Templates ----
+    match /serviceTemplates/{templateId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(templateId) && isSuperAdmin()
+        && isValidServiceTemplate(incoming(), templateId)
+        && incoming().keys().hasAll(['id', 'name', 'industry', 'agentName', 'engineProvider', 'language', 'personality', 'speakingSpeed', 'greeting', 'fallbackResponse', 'enabledTools', 'defaultPlanId', 'defaultCurrency', 'defaultMonthlyPrice', 'defaultMonthlyMinutes', 'defaultMaxAgents', 'defaultMaxNumbers', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'name', 'industry', 'description', 'agentName', 'engineProvider', 'language', 'voiceGender', 'accent', 'responseStyle', 'autoLanguageSwitch', 'personality', 'tone', 'speakingSpeed', 'greeting', 'fallbackResponse', 'escalationRule', 'customInstructions', 'enabledTools', 'knowledgeTitle', 'knowledgeCategory', 'knowledgeContent', 'defaultPlanId', 'defaultCurrency', 'defaultMonthlyPrice', 'defaultMonthlyMinutes', 'defaultMaxAgents', 'defaultMaxNumbers', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(templateId) && isSuperAdmin()
+        && isValidServiceTemplate(incoming(), templateId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'description', 'agentName', 'engineProvider', 'language', 'voiceGender', 'accent', 'responseStyle', 'autoLanguageSwitch', 'personality', 'tone', 'speakingSpeed', 'greeting', 'fallbackResponse', 'escalationRule', 'customInstructions', 'enabledTools', 'knowledgeTitle', 'knowledgeCategory', 'knowledgeContent', 'defaultPlanId', 'defaultCurrency', 'defaultMonthlyPrice', 'defaultMonthlyMinutes', 'defaultMaxAgents', 'defaultMaxNumbers', 'updatedAt']);
+      allow delete: if isValidId(templateId) && isSuperAdmin();
+    }
+
+    // ---- Super Admin Subscription Payment Ledger ----
+    match /subscriptionPayments/{paymentId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isValidId(paymentId) && isSuperAdmin()
+        && isValidSubscriptionPayment(incoming(), paymentId)
+        && incoming().keys().hasAll(['id', 'tenantId', 'businessName', 'amount', 'currency', 'billingCycle', 'method', 'status', 'paidAt', 'recordedBy', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'tenantId', 'businessName', 'amount', 'currency', 'billingCycle', 'periodLabel', 'method', 'status', 'note', 'paidAt', 'recordedBy', 'createdAt'])
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(paymentId) && isSuperAdmin()
+        && isValidSubscriptionPayment(incoming(), paymentId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().recordedBy == existing().recordedBy
+        && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'currency', 'billingCycle', 'periodLabel', 'method', 'status', 'note', 'paidAt']);
+      allow delete: if isValidId(paymentId) && isSuperAdmin();
+    }
+
+    // ---- Server-Only DID Routing Index & Encrypted Vault ----
+    match /phoneNumberIndex/{normalizedNumber} {
+      allow read, write: if false;
+    }
+
+    match /platformSecrets/{secretId} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,63 @@
+services:
+  # Voxloom Web Application + Express/WebSocket Control Plane
+  voxloom-web:
+    image: node:22-alpine
+    working_dir: /app
+    command: sh -c "npm install && npm run build && npm start"
+    ports:
+      - "3000:3000"
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    environment:
+      - PORT=3000
+      - IZWI_BASE_URL=http://izwi:8080
+    depends_on:
+      - izwi
+
+  # Primary Self-Hosted Voice Engine (CPU profile)
+  # Reference: https://github.com/izwi-ai/izwi
+  izwi:
+    profiles: ["izwi-cpu"]
+    image: ghcr.io/izwi-ai/izwi:latest
+    ports:
+      - "8080:8080"
+    environment:
+      - IZWI_API_KEY=${IZWI_API_KEY:-}
+    volumes:
+      - izwi-models:/root/.local/share/izwi
+    restart: unless-stopped
+
+  # Primary Self-Hosted Voice Engine (NVIDIA CUDA profile)
+  # Requires NVIDIA Container Toolkit + Ampere or newer GPU
+  izwi-cuda:
+    profiles: ["izwi-cuda"]
+    image: ghcr.io/izwi-ai/izwi:cuda
+    ports:
+      - "8080:8080"
+    environment:
+      - IZWI_API_KEY=${IZWI_API_KEY:-}
+    volumes:
+      - izwi-models:/root/.local/share/izwi
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # Optional Open-Source PBX (Asterisk) for SIP trunk / AudioSocket telephony
+  asterisk:
+    profiles: ["telephony"]
+    image: andrius/asterisk:latest
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "8088:8088"
+    restart: unless-stopped
+
+volumes:
+  izwi-models:

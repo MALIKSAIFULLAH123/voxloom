@@ -1,0 +1,6 @@
+{
+  "name": "Voxloom",
+  "description": "Multi-tenant AI voice agent SaaS platform for self-hosted Izwi voice engines, telephony workflows, knowledge bases, and role-based business operations.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
